@@ -5,14 +5,16 @@ Every call to the Financial Datasets API lives here, so app.py only deals
 with showing data. Docs: https://docs.financialdatasets.ai
 """
 
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import requests
 import yfinance as yf
 
 BASE_URL = "https://api.financialdatasets.ai"
+TIINGO_URL = "https://api.tiingo.com/tiingo"
 TIMEOUT = 15  # seconds
+_session = requests.Session()  # keep-alive: reuses the TLS connection across calls
 
 
 class APIError(Exception):
@@ -23,7 +25,7 @@ def _get(path, api_key, params=None, url=None):
     """Send one GET request and return the JSON body, or raise APIError."""
     headers = {"X-API-KEY": api_key}
     try:
-        response = requests.get(
+        response = _session.get(
             url or f"{BASE_URL}{path}", headers=headers, params=params, timeout=TIMEOUT
         )
     except requests.RequestException as err:
@@ -34,7 +36,7 @@ def _get(path, api_key, params=None, url=None):
 
     messages = {
         401: "Your API key was rejected. Check it in .streamlit/secrets.toml.",
-        402: "This data needs a paid Financial Datasets plan.",
+        402: "Out of Financial Datasets credits (or this data needs a paid plan).",
         404: "Ticker not found.",
         429: "Too many requests. Wait a minute and try again.",
     }
@@ -43,12 +45,18 @@ def _get(path, api_key, params=None, url=None):
 
 # --- Prices -----------------------------------------------------------------
 
+def is_crypto(ticker):
+    """BTC-USD, ETH-USDT... are coins; AAPL or BRK-B are stocks."""
+    # shortcut: only USD/stablecoin pairs count; add quote currencies here if you need EUR or BTC pairs.
+    return ticker.endswith(("-USD", "-USDT", "-USDC"))
+
+
 def get_prices(ticker, start, end, api_key):
     """Daily open/high/low/close/volume, following pagination to the end."""
     body = _get(
-        "/prices/",
+        "/crypto/prices/" if is_crypto(ticker) else "/prices/",
         api_key,
-        {"ticker": ticker, "interval": "day",
+        {"ticker": ticker, "interval": "day", "interval_multiplier": 1,
          "start_date": start.isoformat(), "end_date": end.isoformat()},
     )
     rows = body.get("prices", [])
@@ -58,9 +66,30 @@ def get_prices(ticker, start, end, api_key):
     return _to_price_frame(rows)
 
 
+def get_prices_tiingo(ticker, start, end, token):
+    """Free backup with clean daily history (stocks and crypto). Empty frame on any failure."""
+    params = {"startDate": start.isoformat(), "endDate": end.isoformat(), "token": token}
+    try:
+        if is_crypto(ticker):
+            params.update(tickers=ticker.replace("-", "").lower(), resampleFreq="1day")
+            response = _session.get(f"{TIINGO_URL}/crypto/prices", params=params, timeout=TIMEOUT)
+            body = response.json() if response.ok else []
+            rows = body[0].get("priceData", []) if body else []
+        else:
+            response = _session.get(f"{TIINGO_URL}/daily/{ticker.replace('.', '-')}/prices",
+                                    params=params, timeout=TIMEOUT)
+            rows = response.json() if response.ok else []
+    except (requests.RequestException, ValueError):
+        return pd.DataFrame()
+    return _to_price_frame(rows, time_key="date") if isinstance(rows, list) else pd.DataFrame()
+
+
 def get_prices_yfinance(ticker, start, end):
-    """Backup price source (free, no key) used when the API can't serve prices."""
-    data = yf.Ticker(ticker).history(start=start, end=end)
+    """Last-resort backup (free, no key, unofficial: can break without warning)."""
+    try:
+        data = yf.Ticker(ticker).history(start=start, end=end + timedelta(days=1))  # end is exclusive
+    except Exception:  # yfinance raises many types on network/ticker errors
+        return pd.DataFrame()
     if data.empty:
         return pd.DataFrame()
     data.index = data.index.tz_localize(None).normalize()
@@ -68,19 +97,20 @@ def get_prices_yfinance(ticker, start, end):
     return data.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]]
 
 
-def _to_price_frame(rows):
-    """Turn the API's list of prices into a DataFrame indexed by date."""
+def _to_price_frame(rows, time_key="time"):
+    """Turn a list of price dicts into a DataFrame indexed by date."""
     if not rows:
         return pd.DataFrame()
     frame = pd.DataFrame(rows)
-    frame["date"] = pd.to_datetime(frame["time"]).dt.tz_localize(None).dt.normalize()
+    frame["date"] = pd.to_datetime(frame[time_key]).dt.tz_localize(None).dt.normalize()
     frame = frame.drop_duplicates("date").set_index("date").sort_index()
     return frame[["open", "high", "low", "close", "volume"]]
 
 
 def get_price_snapshot(ticker, api_key):
     """Latest real-time price with the day's change and change percent."""
-    return _get("/prices/snapshot", api_key, {"ticker": ticker}).get("snapshot", {})
+    path = "/crypto/prices/snapshot" if is_crypto(ticker) else "/prices/snapshot"
+    return _get(path, api_key, {"ticker": ticker}).get("snapshot", {})
 
 
 # --- Company information ---------------------------------------------------
